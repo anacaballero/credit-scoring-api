@@ -8,14 +8,23 @@ Steps:
 4. Choose the decision threshold on out-of-fold predictions of the training
    set (best F1 for the default class), so the test set is never touched.
 5. Evaluate once on the test set and save the model, threshold and metrics.
+6. Record the run in MLflow (parameters, metrics, the data's fingerprint and
+   the model) and register the model as a new version of "credit-scoring".
+
+MLflow writes to mlflow.db and mlruns/ in this folder, unless the
+MLFLOW_TRACKING_URI environment variable points somewhere else.
 """
 
+import hashlib
 import json
+import os
 from pathlib import Path
 
 import joblib
+import mlflow
 import numpy as np
 import pandas as pd
+from mlflow.models import infer_signature
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
@@ -34,6 +43,8 @@ ROOT = Path(__file__).resolve().parent
 DATA = ROOT / "data" / "german_credit.csv"
 MODEL_DIR = ROOT / "model"
 SEED = 42
+EXPERIMENT = "credit-scoring"
+REGISTERED_MODEL = "credit-scoring"
 
 # "sex" is in the data but is NOT used as an input: deciding credit by sex is
 # discrimination. It is kept only to check the model's outputs by group.
@@ -51,7 +62,19 @@ def build_preprocessing() -> ColumnTransformer:
     )
 
 
+def setup_mlflow() -> None:
+    """Local tracking by default: a SQLite file for runs and the model registry,
+    and the mlruns/ folder for the saved files (models, metrics.json)."""
+    uri = os.environ.get("MLFLOW_TRACKING_URI", f"sqlite:///{(ROOT / 'mlflow.db').as_posix()}")
+    mlflow.set_tracking_uri(uri)
+    if mlflow.get_experiment_by_name(EXPERIMENT) is None:
+        mlflow.create_experiment(EXPERIMENT, artifact_location=(ROOT / "mlruns").as_uri())
+    mlflow.set_experiment(EXPERIMENT)
+
+
 def main() -> None:
+    setup_mlflow()
+    data_sha256 = hashlib.sha256(DATA.read_bytes()).hexdigest()
     df = pd.read_csv(DATA)
     df["default"] = (df["risk"] == 0).astype(int)
 
@@ -131,13 +154,82 @@ def main() -> None:
         "review_rate_by_sex": review_rate_by_sex,
     }
 
+    model_version = log_to_mlflow(
+        metrics, grid, best_model, X_train, data_sha256, candidates
+    )
+    metrics["model_version"] = model_version
+
     MODEL_DIR.mkdir(exist_ok=True)
     joblib.dump(
-        {"pipeline": best_model, "threshold": threshold, "model_name": best_name, "features": FEATURES},
+        {
+            "pipeline": best_model,
+            "threshold": threshold,
+            "model_name": best_name,
+            "model_version": model_version,
+            "features": FEATURES,
+        },
         MODEL_DIR / "model.joblib",
     )
     (MODEL_DIR / "metrics.json").write_text(json.dumps(metrics, indent=2))
     print(json.dumps(metrics, indent=2))
+
+
+def log_to_mlflow(metrics, grid, best_model, X_train, data_sha256, candidates) -> str:
+    """One parent run per training, with a child run for each candidate model.
+    Returns the version number the model registry gave to the chosen model."""
+    with mlflow.start_run(run_name="train") as run:
+        mlflow.set_tag("chosen_model", metrics["chosen_model"])
+        mlflow.log_params(
+            {
+                "data_file": DATA.name,
+                "data_sha256": data_sha256,
+                "rows": metrics["rows"],
+                "features": ",".join(FEATURES),
+                "test_size": 0.2,
+                "cv_folds": 5,
+                "seed": SEED,
+                "chosen_model": metrics["chosen_model"],
+            }
+        )
+
+        # One child run per candidate, so the MLflow UI can compare them side by side.
+        for name, (_, cv_auc) in candidates.items():
+            with mlflow.start_run(run_name=name, nested=True):
+                if name == "random_forest":
+                    mlflow.log_params(grid.best_params_)
+                mlflow.log_metric("cv_roc_auc", cv_auc)
+
+        cm = metrics["test"]["confusion_matrix"]
+        mlflow.log_metrics(
+            {
+                "cv_roc_auc": candidates[metrics["chosen_model"]][1],
+                "threshold": metrics["threshold"],
+                "test_roc_auc": metrics["test"]["roc_auc"],
+                "test_f1_default": metrics["test"]["f1_default"],
+                "test_tp": cm["tp"],
+                "test_fp": cm["fp"],
+                "test_fn": cm["fn"],
+                "test_tn": cm["tn"],
+                **{f"review_rate_{sex}": rate for sex, rate in metrics["review_rate_by_sex"].items()},
+            }
+        )
+        mlflow.log_dict(metrics, "metrics.json")
+
+        example = X_train.head(5)
+        info = mlflow.sklearn.log_model(
+            best_model,
+            name="model",
+            signature=infer_signature(example, best_model.predict_proba(example)),
+            input_example=example,
+            registered_model_name=REGISTERED_MODEL,
+            # MLflow saves scikit-learn models with skops, which refuses tree
+            # objects unless told they are trusted. This model was trained here.
+            skops_trusted_types=["sklearn.tree._tree.Tree"],
+        )
+        version = str(info.registered_model_version)
+        mlflow.set_tag("model_version", version)
+        print(f"MLflow run {run.info.run_id}: registered {REGISTERED_MODEL} version {version}")
+    return version
 
 
 if __name__ == "__main__":
