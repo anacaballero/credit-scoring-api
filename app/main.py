@@ -1,5 +1,8 @@
 """Credit scoring API: send one loan application, get the probability of default."""
 
+import json
+import os
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
@@ -8,7 +11,10 @@ import pandas as pd
 from fastapi import FastAPI
 from pydantic import BaseModel, Field
 
-MODEL_PATH = Path(__file__).resolve().parent.parent / "model" / "model.joblib"
+ROOT = Path(__file__).resolve().parent.parent
+MODEL_PATH = ROOT / "model" / "model.joblib"
+# Every prediction is appended here as one JSON line, for monitoring (see monitor.py).
+DEFAULT_PREDICTION_LOG = ROOT / "logs" / "predictions.jsonl"
 artifact = joblib.load(MODEL_PATH)
 
 app = FastAPI(
@@ -60,11 +66,28 @@ class Prediction(BaseModel):
     decision: Literal["approve", "review"]
     threshold: float
     model: str
+    model_version: str
 
 
 @app.get("/health")
 def health() -> dict:
-    return {"status": "ok", "model": artifact["model_name"]}
+    return {
+        "status": "ok",
+        "model": artifact["model_name"],
+        "model_version": artifact["model_version"],
+    }
+
+
+def log_prediction(application: Application, prediction: Prediction) -> None:
+    path = Path(os.environ.get("PREDICTION_LOG", DEFAULT_PREDICTION_LOG))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        **application.model_dump(),
+        **prediction.model_dump(),
+    }
+    with path.open("a", encoding="utf-8") as file:
+        file.write(json.dumps(record) + "\n")
 
 
 @app.post("/predict", response_model=Prediction)
@@ -72,9 +95,12 @@ def predict(application: Application) -> Prediction:
     row = pd.DataFrame([application.model_dump()])[artifact["features"]]
     probability = float(artifact["pipeline"].predict_proba(row)[0, 1])
     threshold = artifact["threshold"]
-    return Prediction(
+    prediction = Prediction(
         default_probability=round(probability, 4),
         decision="review" if probability >= threshold else "approve",
         threshold=round(threshold, 4),
         model=artifact["model_name"],
+        model_version=artifact["model_version"],
     )
+    log_prediction(application, prediction)
+    return prediction
