@@ -72,7 +72,7 @@ def main() -> None:
     )
     logreg_auc = cross_val_score(logreg, X_train, y_train, cv=cv, scoring="roc_auc")
 
-    # Random forest tuned with GridSearchCV, as in the 2019 test.
+    # Random forest tuned with GridSearchCV.
     forest = Pipeline(
         [
             ("prep", build_preprocessing()),
