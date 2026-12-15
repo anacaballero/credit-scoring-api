@@ -42,6 +42,8 @@ docker run --rm -p 8000:8000 credit-scoring-api
 
 Then open http://localhost:8000/docs to try the API from the browser.
 
+![POST /predict in the interactive docs](docs/api.png)
+
 Example call:
 
 ```bash
@@ -74,4 +76,5 @@ train.py                 training, threshold and metrics
 app/main.py              API (FastAPI)
 tests/test_api.py        API tests
 Dockerfile               image that trains the model and starts the API
+docs/api.png             screenshot of the API
 ```
