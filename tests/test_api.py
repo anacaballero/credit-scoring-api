@@ -1,0 +1,49 @@
+from fastapi.testclient import TestClient
+
+from app.main import app
+
+client = TestClient(app)
+
+VALID = {
+    "job": 2,
+    "housing": "own",
+    "saving_accounts": "little",
+    "checking_account": "moderate",
+    "credit_amount": 5951,
+    "duration": 48,
+    "purpose": "radio/TV",
+    "age": 22,
+}
+
+
+def test_health():
+    response = client.get("/health")
+    assert response.status_code == 200
+    assert response.json()["status"] == "ok"
+
+
+def test_predict_returns_probability_and_decision():
+    response = client.post("/predict", json=VALID)
+    assert response.status_code == 200
+    body = response.json()
+    assert 0.0 <= body["default_probability"] <= 1.0
+    assert body["decision"] in {"approve", "review"}
+    expected = "review" if body["default_probability"] >= body["threshold"] else "approve"
+    assert body["decision"] == expected
+
+
+def test_unknown_category_is_rejected():
+    response = client.post("/predict", json={**VALID, "housing": "castle"})
+    assert response.status_code == 422
+
+
+def test_missing_field_is_rejected():
+    incomplete = {key: value for key, value in VALID.items() if key != "age"}
+    response = client.post("/predict", json=incomplete)
+    assert response.status_code == 422
+
+
+def test_sex_is_not_an_input():
+    response = client.post("/predict", json={**VALID, "sex": "female"})
+    assert response.status_code == 200
+    assert response.json() == client.post("/predict", json=VALID).json()
